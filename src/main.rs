@@ -124,6 +124,7 @@ fn main() {
     let mut shard_count: u64 = 1;
     let mut depth: u64 = 1 << 24;
     let mut rounds: u64 = 0;
+    let mut round_start: u64 = 0;
     let mut targets: Option<String> = None;
     let mut selftest = false;
 
@@ -153,6 +154,10 @@ fn main() {
             }
             "--rounds" => {
                 rounds = args[i + 1].parse().unwrap_or(rounds);
+                i += 2;
+            }
+            "--round-start" => {
+                round_start = args[i + 1].parse().unwrap_or(round_start);
                 i += 2;
             }
             "--targets" => {
@@ -265,7 +270,10 @@ fn main() {
     // 1. Walk down from the candidate public key. Profanity's final key is
     //    seed + foundId*2^192 + round, so the seed public key is the candidate
     //    minus both G (round) and 2^192*G (foundId), independently.
-    assert!(rounds < (1 << 16), "rounds must be < 65536");
+    assert!(
+        round_start + rounds < (1 << 16),
+        "round_start + rounds must be < 65536"
+    );
     let entries: usize = ((depth + 1) as u128 * (rounds + 1) as u128) as usize;
     let mut down_addresses: HashMap<[u8; 20], u64> = HashMap::with_capacity(entries);
     if let Some(pk) = pubkey.as_deref().and_then(|p| parse_pubkey(&secp, p)) {
@@ -289,11 +297,31 @@ fn main() {
             .expect("2^192 generator"),
         );
         let neg_g2192 = g2192.negate(&secp);
+        // If this table starts at a non-zero round, every f-point must first
+        // be moved down by round_start*G before the inner r-loop begins.
+        let neg_round_start_g = if round_start == 0 {
+            None
+        } else {
+            let mut b = [0u8; 32];
+            b[24..32].copy_from_slice(&round_start.to_be_bytes());
+            let sk = SecretKey::from_slice(&b).expect("round_start scalar");
+            Some(
+                PublicKey::from_secret_key(&secp, &sk).negate(&secp),
+            )
+        };
         let mut f_point = pk;
         for f in 0..=depth {
-            let mut r_point = f_point;
+            let mut r_point = match &neg_round_start_g {
+                Some(neg) => {
+                    PublicKey::combine(&f_point, neg).expect("point subtraction round_start")
+                }
+                None => f_point,
+            };
             for r in 0..=rounds {
-                down_addresses.insert(address_of(&r_point), (f << 16) | r);
+                down_addresses.insert(
+                    address_of(&r_point),
+                    (f << 16) | (round_start + r),
+                );
                 r_point = PublicKey::combine(&r_point, &neg_g1).expect("point subtraction 1");
             }
             if f > 0 && f % (1 << 20) == 0 {
@@ -302,8 +330,8 @@ fn main() {
             f_point = PublicKey::combine(&f_point, &neg_g2192).expect("point subtraction 2^192");
         }
         eprintln!(
-            "  walk-down complete: {} addresses (depth={}, rounds={}) from the candidate pubkey",
-            down_addresses.len(), depth, rounds
+            "  walk-down complete: {} addresses (depth={}, rounds={}..={}) from the candidate pubkey",
+            down_addresses.len(), depth, round_start, round_start + rounds
         );
     } else {
         down_addresses.insert(expected, 0);
@@ -376,11 +404,12 @@ fn main() {
     let secs = started.elapsed().as_secs_f64();
     let hits = matched.load(Ordering::Relaxed);
     println!(
-        "{{\"address\":\"{}\",\"shard\":\"{}/{}\",\"depth\":{},\"rounds\":{},\"seeds_checked\":{},\"seconds\":{:.1},\"match\":{}}}",
+        "{{\"address\":\"{}\",\"shard\":\"{}/{}\",\"depth\":{},\"round_start\":{},\"rounds\":{},\"seeds_checked\":{},\"seconds\":{:.1},\"match\":{}}}",
         address,
         shard_index,
         shard_count,
         depth,
+        round_start,
         rounds,
         checked.load(Ordering::Relaxed),
         secs,
